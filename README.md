@@ -98,34 +98,80 @@ DATA_ROOT=./data PORT=8080 python3 -m app.server
 * 未触及元素**逐字节保留**原始线格式（原生类型与字段顺序不变），
   仅重新计算发生变化的外层文档/数组长度；数组删除元素后键名重新连续编号；
 * 默认不导出墓碑，可用 `include_hidden=1` 包含；
-* 导出文件重新合入空库的结果，与当前可见视图一致（有测试覆盖）。
+* 导出文件重新合入空库的结果，与当前可见视图一致（有测试覆盖）；
+* **慢导出锁起始快照**：快照在全局锁内一次性捕获后释放锁逐帧流式产出，
+  期间并发合入/撤回既不中断导出也不会串版；撤回的批次文件受引用计数
+  保护，延迟到导出结束才回收，进程重启时清扫无引用残件。
+
+## 掉电 WAL 预写日志恢复
+
+冷备归并后，回放掉电 `.bson` 预写日志把增量追平。日志帧仍是标准 BSON
+文档（受同一套类型白名单与单篇 16 MiB 上限约束），按顶层字段分两类：
+
+* **写帧**：冷备顶层契约（非空串 `_id`、非负 int64 `rev`、可选 bool
+  `deleted`）**外带**一个非空字符串字段 `tx`。合入时仅剔除顶层 `tx`
+  元素，其余元素**逐字节、按原顺序保留**，只重算外层文档长度（内层同名
+  `tx` 不动）。
+* **提交帧**：顶层**仅含**非空串 `tx` 与非负 int64 `lsn` 两个字段。
+
+### 掉电容忍（不报错，报告偏移并舍弃）
+
+* 流尾不足 4 字节（无长度头）、或长度头合法但帧体未收齐的**断尾半帧**，
+  连同所有**未提交事务**（有写帧无提交帧）一起舍弃，报告给出文档号与
+  字节偏移。
+* 库中已存在同 `(tx, lsn)` 的事务，重放时**整事务幂等跳过**，不重复套用。
+
+### 回放与归并
+
+* 已提交事务按 **lsn 升序**排列（同 tx 内写帧按帧序），允许同 `_id`
+  多次套用，沿用既有的 **rev 高低与墓碑/复活拦截规则**。
+* 整轮回放作为一个 `kind='wal'` 批次压入**批次栈**，可随 LIFO 撤回精确
+  还原数据并注销其 `tx`（还原 tx 命名空间）。
+* 页面展示帧/事务/采纳/跳过/半帧/未提交统计，并提供**试跑（dry-run）**：
+  只模拟归并统计，现库与文件系统均不改动。
+
+### 整份退回（硬错误，现库不改，服务存活）
+
+下列情况累计报告**文档号、字节偏移、原因**后整份退回，临时 spool
+立即删除，数据库不写入任何内容：
+
+1. 帧长非法（`< 5`）或声明长度超过 16 MiB；
+2. 完整帧 BSON 结构有误（类型非法、越界、截断等）；
+3. 写帧缺非空串 `tx`、剔除 tx 后不满足冷备契约；提交帧含多余字段、
+   `lsn` 不是非负 int64；
+4. 同一 `tx` 重复提交，或提交帧之后又出现该 tx 的写帧；
+5. `lsn` 冲突：本流内两个 tx 复用同一 lsn，或该 lsn 已在库中归属其他 tx；
+6. 同 tx 已在库中应用但本次提交 lsn 与库中不一致。
 
 ## HTTP API 摘要
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查 |
-| GET | `/api/stats` | 汇总统计 |
-| POST | `/api/batches?filename=x.bson` | 上传一个批次（原始 BSON 流） |
-| GET | `/api/batches` | 批次列表 |
+| GET | `/api/stats` | 汇总统计（含 WAL 轮次/事务/最大 lsn） |
+| POST | `/api/batches?filename=x.bson` | 上传一个冷备批次（原始 BSON 流） |
+| GET | `/api/batches` | 批次列表（`kind` 区分 cold/wal） |
 | POST | `/api/batches/withdraw` | 撤回最近批次，或 body 指定 `batch_id` |
+| POST | `/api/wal/recover?dry_run=0&filename=x.bson` | 回放/试跑一份 WAL 日志 |
+| GET | `/api/wal/txns` | 已应用 WAL 事务（tx/lsn/写帧数/批次） |
 | GET | `/api/records?limit=&offset=&include_hidden=` | 当前视图分页 |
 | GET | `/api/records/raw?doc_id=&view=tree` | 原始 BSON 下载 / 带类型结构视图 |
-| GET | `/api/samples` | 样本清单 |
+| GET | `/api/samples` | 样本清单（含 WAL 正反例） |
 | GET | `/api/samples/download?key=` | 下载样本 |
 | GET | `/api/samples/oversize` | 流式生成的超限样本 |
-| GET | `/api/export?exclude=&include_hidden=` | 流式脱敏导出 |
+| GET | `/api/export?exclude=&include_hidden=` | 流式脱敏导出（起始快照隔离） |
 
 ## 目录结构
 
 ```
 app/
   bson_codec.py   # 流式分帧、严格校验、保字节剪枝、测试用编码器
-  store.py        # SQLite 持久化、归并规则、墓碑、撤回快照、流式导出
-  samples.py      # 合法/畸形样本与超限流生成器
+  wal.py          # WAL 流式扫描、断尾半帧、tx 剔除、提交/lsn 契约校验
+  store.py        # SQLite 持久化、归并规则、墓碑、撤回快照、WAL 回放、导出快照隔离
+  samples.py      # 合法/畸形冷备与 WAL 样本、超限流生成器
   server.py       # 标准库 HTTP 服务与 API
   static/index.html  # 中文工作台页面（原生 JS，无构建步骤）
-tests/            # 63 个测试：编解码/剪枝/归并/内存边界/HTTP 端到端
+tests/            # 115 个测试：编解码/剪枝/归并/WAL 恢复/导出快照/内存边界/HTTP 端到端
 Dockerfile
 docker-compose.yml
 run_tests.sh
@@ -136,7 +182,11 @@ run_tests.sh
 * 分帧器只维护“当前帧”的有界缓冲（块大小 64 KiB，单帧上限 16 MiB），
   读到长度头先校验上限，**绝不按声明长度预分配**；
 * 摄取时原始字节同步落盘，解析后仅留存轻量元组，解析树立即释放；
+* WAL 恢复同样单遍流式：原始日志落盘 spool，内存只留每帧轻量元数据与
+  事务状态，**不随日志长度、未提交事务数或虚报长度增长**；回放时按偏移
+  从 spool 单帧回读、剔除 tx 后写入批次文件；
 * 导出为生成器，逐篇读帧/剪枝/写出；
 * 嵌套深度限制 100 层，防止恶意深嵌套耗尽解释器栈；
-* `tests/test_memory.py` 用 `tracemalloc` 断言：400 篇文档、1 GiB 虚报
-  长度、300 篇摄取与导出等场景下内存增量保持有界。
+* `tests/test_memory.py` 与 `tests/test_wal.py` 用 `tracemalloc` 断言：
+  数百篇文档、1 GiB 虚报长度、大量交错事务、未提交事务与半帧等场景下
+  内存增量保持有界。

@@ -91,6 +91,69 @@ SAMPLES = [
         "畸形：字符串含非法 UTF-8 字节",
         "整批拒收：编码非法",
     ),
+    Sample(
+        "wal_valid_recovery",
+        "wal_valid_recovery.bson",
+        "valid",
+        "WAL 正例：交错两事务、乱序提交（tx 顺序与 lsn 不一致）、未提交事务、流尾断尾半帧",
+        "可恢复：半帧与未提交事务舍弃并报偏移，已提交事务按 lsn 升序回放",
+    ),
+    Sample(
+        "wal_idempotent_replay",
+        "wal_idempotent_replay.bson",
+        "valid",
+        "WAL 正例：先恢复 wal_valid_recovery 后再试跑/上传本流，含库中已存在的同 (tx, lsn) 事务",
+        "同 tx、lsn 重放整体跳过，不重复套用",
+    ),
+    Sample(
+        "wal_bad_dup_commit",
+        "wal_bad_dup_commit.bson",
+        "malformed",
+        "WAL 反例：同一 tx 出现两个提交帧（重复提交）",
+        "整份退回：tx 重复提交，现库不改",
+    ),
+    Sample(
+        "wal_bad_write_after_commit",
+        "wal_bad_write_after_commit.bson",
+        "malformed",
+        "WAL 反例：某 tx 提交帧之后又出现该 tx 的写帧",
+        "整份退回：提交后续写",
+    ),
+    Sample(
+        "wal_bad_lsn_conflict",
+        "wal_bad_lsn_conflict.bson",
+        "malformed",
+        "WAL 反例：两个不同 tx 的提交帧使用相同 lsn",
+        "整份退回：lsn 冲突",
+    ),
+    Sample(
+        "wal_bad_illegal_length",
+        "wal_bad_illegal_length.bson",
+        "malformed",
+        "WAL 反例：中间帧长度头非法（< 5）",
+        "整份退回：帧长非法",
+    ),
+    Sample(
+        "wal_bad_corrupt_frame",
+        "wal_bad_corrupt_frame.bson",
+        "malformed",
+        "WAL 反例：完整帧被破坏（类型字节非法）",
+        "整份退回：完整帧有误",
+    ),
+    Sample(
+        "wal_bad_contract",
+        "wal_bad_contract.bson",
+        "malformed",
+        "WAL 反例：提交帧含多余字段 / 写帧 tx 为空串等契约错误",
+        "整份退回：契约不符",
+    ),
+    Sample(
+        "wal_tail_halfframe",
+        "wal_tail_halfframe.bson",
+        "valid",
+        "WAL 边界：合法事务后跟流尾 3 字节残片（不足长度头）",
+        "可恢复：残片作为半帧报偏移并舍弃",
+    ),
 ]
 
 
@@ -249,6 +312,132 @@ _BUILDERS = {
     "bad_dup_id": _bad_dup_id,
     "bad_utf8": _bad_utf8,
 }
+
+
+# ---------------------------------------------------------------------------
+# WAL 预写日志样本（写帧 = 冷备契约 + 顶层 tx；提交帧仅 tx + 非负 int64 lsn）
+# ---------------------------------------------------------------------------
+def _write(tx: str, doc_id: str, rev: int, deleted=None, **extra) -> bytes:
+    items = [("_id", doc_id), ("rev", bson.Int64(rev)), ("tx", tx)]
+    if deleted is not None:
+        items.append(("deleted", deleted))
+    items.extend(extra.items())
+    return bson.encode_document(items)
+
+
+def _commit(tx: str, lsn: int) -> bytes:
+    return bson.encode_document([("tx", tx), ("lsn", bson.Int64(lsn))])
+
+
+def _wal_valid_recovery() -> bytes:
+    # 事务 tx-A 与 tx-B 交错；提交顺序乱序（tx-B 的 lsn=10 先提交，
+    # tx-A 的 lsn=20 后提交），回放必须按 lsn 升序。
+    # tx-C 只写不提交（模拟掉电），末尾再放一个断尾半帧。
+    out = b"".join(
+        [
+            _write("tx-A", "doc-1", 1, v="a1"),
+            _write("tx-B", "doc-2", 1, v="b1"),
+            _write("tx-A", "doc-1", 2, v="a2"),
+            _write("tx-C", "doc-4", 1, v="uncommitted"),
+            _commit("tx-B", 10),
+            _write("tx-A", "doc-3", 5, v="a3"),
+            _commit("tx-A", 20),
+            # tx-C 没有提交帧 -> 未提交事务舍弃
+        ]
+    )
+    # 断尾半帧：合法长度头（声明 120 字节）但只给少量字节
+    half = (120).to_bytes(4, "little") + b"\x02_id\x00" + b"\x05\x00\x00\x00z\x00"
+    return out + half
+
+
+def _wal_idempotent_replay() -> bytes:
+    # 与 wal_valid_recovery 中 tx-A 同 (tx, lsn) 的重放（整体跳过），
+    # 外加一个全新事务 tx-D（lsn=30），验证跳过与新应用并存。
+    return b"".join(
+        [
+            _write("tx-A", "doc-1", 99, v="replayed-should-skip"),
+            _commit("tx-A", 20),  # 库中已有 tx-A@20 -> 跳过
+            _write("tx-D", "doc-5", 1, v="new"),
+            _commit("tx-D", 30),
+        ]
+    )
+
+
+def _wal_bad_dup_commit() -> bytes:
+    return b"".join(
+        [
+            _write("tx-X", "d1", 1),
+            _commit("tx-X", 1),
+            _commit("tx-X", 2),  # 重复提交
+        ]
+    )
+
+
+def _wal_bad_write_after_commit() -> bytes:
+    return b"".join(
+        [
+            _write("tx-X", "d1", 1),
+            _commit("tx-X", 1),
+            _write("tx-X", "d1", 2),  # 提交后续写
+        ]
+    )
+
+
+def _wal_bad_lsn_conflict() -> bytes:
+    return b"".join(
+        [
+            _write("tx-X", "d1", 1),
+            _write("tx-Y", "d2", 1),
+            _commit("tx-X", 7),
+            _commit("tx-Y", 7),  # lsn 冲突
+        ]
+    )
+
+
+def _wal_bad_illegal_length() -> bytes:
+    good = _write("tx-X", "d1", 1) + _commit("tx-X", 1)
+    # 中间插入一个长度头为 3（< 5）的非法帧，再补若干字节
+    bad = (3).to_bytes(4, "little") + b"\x00" * 16
+    return good + bad
+
+
+def _wal_bad_corrupt_frame() -> bytes:
+    frame = bytearray(_write("tx-X", "d1", 1))
+    # 破坏写帧内某个元素类型字节（首个元素的类型位置在偏移 4）
+    frame[4] = 0x11  # Timestamp，不在白名单
+    return bytes(frame) + _commit("tx-X", 1)
+
+
+def _wal_bad_contract() -> bytes:
+    # 提交帧带多余字段 payload
+    bad_commit = bson.encode_document(
+        [("tx", "tx-Z"), ("lsn", bson.Int64(1)), ("payload", "not-allowed")]
+    )
+    # 写帧 tx 为空串
+    bad_write = bson.encode_document(
+        [("_id", "d9"), ("rev", bson.Int64(1)), ("tx", "")]
+    )
+    return bad_commit + bad_write
+
+
+def _wal_tail_halfframe() -> bytes:
+    good = _write("tx-Q", "d1", 1, v="ok") + _commit("tx-Q", 1)
+    # 流尾 3 字节残片，不足长度头
+    return good + b"\x10\x20\x30"
+
+
+_WAL_BUILDERS = {
+    "wal_valid_recovery": _wal_valid_recovery,
+    "wal_idempotent_replay": _wal_idempotent_replay,
+    "wal_bad_dup_commit": _wal_bad_dup_commit,
+    "wal_bad_write_after_commit": _wal_bad_write_after_commit,
+    "wal_bad_lsn_conflict": _wal_bad_lsn_conflict,
+    "wal_bad_illegal_length": _wal_bad_illegal_length,
+    "wal_bad_corrupt_frame": _wal_bad_corrupt_frame,
+    "wal_bad_contract": _wal_bad_contract,
+    "wal_tail_halfframe": _wal_tail_halfframe,
+}
+_BUILDERS.update(_WAL_BUILDERS)
 
 
 def generate_sample(key: str) -> bytes:

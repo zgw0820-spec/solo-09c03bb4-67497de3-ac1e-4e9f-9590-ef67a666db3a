@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import bson_codec as bson
 from . import samples
+from . import wal as wal_mod
 from .store import IngestRejected, Store
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -101,6 +102,10 @@ def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
                     return self._oversize_stream()
                 if route == "/api/export":
                     return self._export()
+                if route == "/api/wal/txns":
+                    return self._json(
+                        store.list_wal_txns(int(self._query("limit", "100")))
+                    )
                 self._error(HTTPStatus.NOT_FOUND, "路由不存在")
             except (ValueError, KeyError) as exc:
                 self._error(HTTPStatus.BAD_REQUEST, f"请求参数错误: {exc}")
@@ -114,10 +119,21 @@ def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
                     return self._upload()
                 if route == "/api/batches/withdraw":
                     return self._withdraw()
+                if route == "/api/wal/recover":
+                    return self._wal_recover()
                 self._error(HTTPStatus.NOT_FOUND, "路由不存在")
             except IngestRejected as exc:
                 self._json(
                     {"error": "整批拒收，现库未发生变化", "rejected": True, "errors": exc.errors},
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                )
+            except wal_mod.WALRejected as exc:
+                self._json(
+                    {
+                        "error": "整份 WAL 退回，现库未发生变化",
+                        "rejected": True,
+                        "errors": exc.errors,
+                    },
                     HTTPStatus.UNPROCESSABLE_ENTITY,
                 )
             except (ValueError, LookupError) as exc:
@@ -176,6 +192,27 @@ def make_handler(store: Store) -> type[BaseHTTPRequestHandler]:
                 raise ValueError("JSON 请求体缺失或过大")
             raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8"))
+
+        # ---- WAL 恢复 ------------------------------------------------
+        def _wal_recover(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return self._error(HTTPStatus.BAD_REQUEST, "请求体为空")
+            filename = os.path.basename(self._query("filename", "wal.bson")) or "wal.bson"
+            dry_run = self._query("dry_run", "0") in ("1", "true")
+            stream = _LimitedStream(self.rfile, length)
+            info, stats, report = store.recover_wal_stream(stream, filename, dry_run)
+            payload = {
+                "dry_run": dry_run,
+                "stats": stats.__dict__,
+                "report": report,
+            }
+            if info is not None:
+                payload["accepted"] = True
+                payload["batch"] = info.__dict__
+            else:
+                payload["accepted"] = False  # 试跑：现库未改动
+            self._json(payload, 200 if dry_run else 201)
 
         # ---- 记录 ----------------------------------------------------
         def _record_raw(self) -> None:

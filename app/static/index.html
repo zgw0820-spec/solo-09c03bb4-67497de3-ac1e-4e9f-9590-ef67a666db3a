@@ -135,7 +135,26 @@
       <label class="chk"><input type="checkbox" id="exportHidden" /> 包含墓碑</label>
       <button id="exportBtn">导出 .bson</button>
     </div>
-    <div class="hint">导出文件合入空库与当前视图一致；保留字段 _id / rev / deleted 不可剔除。</div>
+    <div class="hint">导出文件合入空库与当前视图一致；保留字段 _id / rev / deleted 不可剔除。慢导出期间并发合入/撤回不中断、不串版。</div>
+  </section>
+
+  <!-- WAL 日志恢复 -->
+  <section>
+    <h2>⑥ 掉电 .bson 预写日志恢复 <span class="tag">写帧=冷备契约外带非空串 tx；提交帧仅含 tx 与非负 int64 lsn。剔除 tx 保字节保序重算长度</span></h2>
+    <div class="drop" id="walDrop">
+      点击选择或拖拽 <b>.bson 日志</b> 到此处
+      <input type="file" id="walInput" accept=".bson,application/octet-stream" hidden />
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label class="chk"><input type="checkbox" id="walDryRun" /> 仅试跑（不写库）</label>
+      <span class="hint">断尾半帧与未提交事务舍弃并报偏移；帧长非法/完整帧有误/重复提交/提交后续写/lsn 冲突则整份退回，现库不改。</span>
+    </div>
+    <div id="walResults"></div>
+    <h2 style="margin-top:16px;font-size:13.5px">已应用事务（tx → lsn）<span class="tag">同 tx、lsn 重放整体跳过；撤回 WAL 轮次会还原 tx 命名空间</span></h2>
+    <table>
+      <thead><tr><th>tx</th><th>lsn</th><th>写帧数</th><th>所属批次</th><th>应用时间</th></tr></thead>
+      <tbody id="walTxnRows"></tbody>
+    </table>
   </section>
 </main>
 
@@ -168,7 +187,8 @@ async function loadStats() {
     ["当前文档总数", s.current_total], ["可见记录", s.visible],
     ["隐藏墓碑", s.hidden_tombstones], ["累计接收文档", s.documents_seen],
     ["陈旧文档", s.stale_total], ["复活拦截", s.revived_blocked_total],
-    ["活跃批次", s.active_batches], ["单篇上限", fmtBytes(s.max_doc_bytes)],
+    ["活跃批次", s.active_batches], ["WAL 轮次", s.wal_batches || 0],
+    ["已应用事务", s.wal_txn_total || 0], ["最大 lsn", s.wal_max_lsn || 0],
   ];
   $("cards").innerHTML = cards.map(([l,n]) =>
     `<div class="card"><div class="n">${fmtNum(n)}</div><div class="l">${l}</div></div>`).join("");
@@ -179,7 +199,7 @@ async function loadBatches() {
   $("batchRows").innerHTML = rows.length ? rows.map(b => `
     <tr>
       <td class="mono">#${b.id}</td>
-      <td class="mono">${esc(b.filename)}</td>
+      <td class="mono">${esc(b.filename)} ${b.kind === "wal" ? '<span class="chip warn">WAL</span>' : '<span class="chip">冷备</span>'}</td>
       <td>${b.status === "active" ? '<span class="chip ok">活跃</span>' : '<span class="chip warn">已撤回</span>'}</td>
       <td>${b.doc_count}</td><td class="ok">${b.accepted_count}</td>
       <td class="warn">${b.stale_count}</td><td class="bad">${b.revived_blocked_count}</td>
@@ -321,11 +341,79 @@ $("exportBtn").onclick = () => {
 };
 $("oversizeBtn").onclick = () => { window.location = "/api/samples/oversize"; };
 
+// ---- WAL 日志恢复 ----
+const walDrop = $("walDrop"), walInput = $("walInput");
+walDrop.onclick = () => walInput.click();
+walDrop.ondragover = (e) => { e.preventDefault(); walDrop.classList.add("hover"); };
+walDrop.ondragleave = () => walDrop.classList.remove("hover");
+walDrop.ondrop = (e) => {
+  e.preventDefault(); walDrop.classList.remove("hover"); handleWalFiles(e.dataTransfer.files);
+};
+walInput.onchange = () => handleWalFiles(walInput.files);
+
+async function handleWalFiles(files) {
+  for (const f of files) await uploadWal(f);
+  walInput.value = "";
+  await refreshAll();
+  loadWalTxns();
+}
+
+function uploadWal(file) {
+  return new Promise((resolve) => {
+    const box = document.createElement("div");
+    box.className = "result";
+    box.innerHTML = `<div>⏳ 日志恢复中 <b>${esc(file.name)}</b>（${fmtBytes(file.size)}）…</div>`;
+    $("walResults").prepend(box);
+    const dry = $("walDryRun").checked ? "1" : "0";
+    fetch(`/api/wal/recover?dry_run=${dry}&filename=${encodeURIComponent(file.name)}`,
+      { method: "POST", body: file })
+      .then(async (r) => {
+        const d = await r.json();
+        if (!r.ok) {
+          box.classList.add("bad");
+          const errs = (d.errors || []).map(e =>
+            `<tr><td>${e.doc_index}</td><td>${e.offset}</td><td>${esc(e.reason)}</td></tr>`).join("");
+          box.innerHTML = `<div>⛔ <b>${esc(file.name)}</b>：${esc(d.error || "整份退回")}，现库未改动</div>
+            <table class="err-table" style="margin-top:8px"><thead><tr><th>文档号</th><th>偏移</th><th>原因</th></tr></thead><tbody>${errs}</tbody></table>`;
+          return;
+        }
+        box.classList.add("ok");
+        const rep = d.report || {};
+        const hf = rep.half_frame;
+        const half = hf ? `<div class="warn">断尾半帧：文档 ${hf.doc_index} 偏移 ${hf.offset}，${esc(hf.reason)}</div>` : "";
+        const uncommitted = (rep.uncommitted_txns || []).length
+          ? `<div class="warn">未提交事务舍弃：${(rep.uncommitted_txns || []).map(esc).join(", ")}</div>` : "";
+        const skipped = (rep.skipped_txns || []).length
+          ? `<div class="muted">幂等跳过事务：${(rep.skipped_txns || []).map(s => esc(s.tx)+"@"+s.lsn).join(", ")}</div>` : "";
+        box.innerHTML = `<div>✅ ${d.dry_run ? "试跑完成（未写库）" : `已恢复为批次 <span class="mono">#${d.batch.id}</span>`}：<b>${esc(file.name)}</b></div>
+          <div class="hint">帧 ${rep.total_frames}（写 ${rep.write_frames} / 提交 ${rep.commit_frames}）·
+            提交事务 ${rep.committed_txn_count}（应用 ${rep.applied_txn_count} / 跳过 ${rep.skipped_txn_count}）·
+            采纳 ${d.stats.accepted} · 陈旧 ${d.stats.stale} · 复活拦截 ${d.stats.revived_blocked}</div>
+          ${half}${uncommitted}${skipped}`;
+      })
+      .catch((e) => { box.classList.add("bad"); box.innerHTML = `<div>⛔ 网络错误：${esc(e.message)}</div>`; })
+      .finally(resolve);
+  });
+}
+
+async function loadWalTxns() {
+  const rows = await api("/api/wal/txns?limit=100");
+  $("walTxnRows").innerHTML = rows.length ? rows.map(t => `
+    <tr>
+      <td class="mono">${esc(t.tx)}</td>
+      <td class="mono">${t.lsn}</td>
+      <td>${t.write_count}</td>
+      <td class="mono">#${t.batch_id}</td>
+      <td class="muted">${t.applied_at.replace("T", " ").replace("+00:00", "")}</td>
+    </tr>`).join("") : `<tr><td colspan="5" class="muted">暂无已应用 WAL 事务</td></tr>`;
+}
+
 async function refreshAll() {
   await Promise.all([loadStats(), loadBatches(), loadRecords()]);
 }
 refreshAll();
 loadSamples();
+loadWalTxns();
 </script>
 </body>
 </html>
